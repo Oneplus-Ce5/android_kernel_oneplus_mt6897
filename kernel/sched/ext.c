@@ -6,6 +6,7 @@
  * Copyright (c) 2022 Tejun Heo <tj@kernel.org>
  * Copyright (c) 2022 David Vernet <dvernet@meta.com>
  */
+
 #define SCX_OP_IDX(op)		(offsetof(struct sched_ext_ops, op) / sizeof(void (*)(void)))
 
 enum scx_internal_consts {
@@ -283,8 +284,6 @@ do {										\
 	current->scx->kf_tasks[1] = NULL;					\
 	__ret;									\
 })
-
-//#include "./slim_walt.c"
 
 /* @mask is constant, always inline to cull unnecessary branches */
 static __always_inline bool scx_kf_allowed(u32 mask)
@@ -1019,9 +1018,6 @@ static void dequeue_task_scx(struct rq *rq, struct task_struct *p, int deq_flags
 		SCX_CALL_OP_TASK(SCX_KF_REST, stopping, p, false);
 	}
 
-	//if(task_current(rq, p))
-	//	scx_update_task_ravg(p, rq, PUT_PREV_TASK, rq->clock);
-
 	if (SCX_HAS_OP(quiescent))
 		SCX_CALL_OP_TASK(SCX_KF_REST, quiescent, p, deq_flags);
 
@@ -1656,9 +1652,6 @@ static void set_next_task_scx(struct rq *rq, struct task_struct *p, bool first)
 	if (SCX_HAS_OP(running) && (p->scx->flags & SCX_TASK_QUEUED))
 		SCX_CALL_OP_TASK(SCX_KF_REST, running, p);
 
-	//if(p->scx->flags & SCX_TASK_QUEUED)
-	//	scx_update_task_ravg(p, rq, PICK_NEXT_TASK, rq->clock);
-
 	watchdog_unwatch_task(p, true);
 
 	/*
@@ -1714,10 +1707,6 @@ static void put_prev_task_scx(struct rq *rq, struct task_struct *p)
 	/* see dequeue_task_scx() on why we skip when !QUEUED */
 	if (SCX_HAS_OP(stopping) && (p->scx->flags & SCX_TASK_QUEUED))
 		SCX_CALL_OP_TASK(SCX_KF_REST, stopping, p, true);
-
-	//if(p->scx->flags & SCX_TASK_QUEUED)
-	//	scx_update_task_ravg(p, rq, PUT_PREV_TASK, rq->clock);
-
 
 	/*
 	 * If we're being called from put_prev_task_balance(), balance_scx() may
@@ -2156,7 +2145,7 @@ static void scx_watchdog_workfn(struct work_struct *work)
 static void task_tick_scx(struct rq *rq, struct task_struct *curr, int queued)
 {
 	update_curr_scx(rq);
-	//scx_update_task_ravg(curr, rq, TASK_UPDATE, rq->clock);
+
 	/*
 	 * While disabling, always resched and refresh core-sched timestamp as
 	 * we can't trust the slice management or ops.core_sched_before().
@@ -2191,7 +2180,6 @@ static int scx_ops_prepare_task(struct task_struct *p, struct task_group *tg)
 			return ret;
 		}
 	}
-	//scx_sched_init_task(p);
 
 	if (p->scx->disallow) {
 		struct rq *rq;
@@ -2324,6 +2312,8 @@ void scx_post_fork(struct task_struct *p)
 	if (scx_enabled()) {
 		struct rq_flags rf;
 		struct rq *rq;
+		p->sched_class = &ext_sched_class;
+		scx_ops_prepare_task(p, task_group(p));
 
 		rq = task_rq_lock(p, &rf);
 		/*
@@ -2337,6 +2327,12 @@ void scx_post_fork(struct task_struct *p)
 		scx_ops_enable_task(p);
 		refresh_scx_weight(p);
 		task_rq_unlock(rq, p, &rf);
+	} else {
+		if (rt_prio(p->prio)) {
+			p->sched_class = &rt_sched_class;
+		} else {
+			p->sched_class = &fair_sched_class;
+		}
 	}
 
 	spin_lock_irq(&scx_tasks_lock);
@@ -2656,6 +2652,7 @@ forward_progress_guaranteed:
 
 	/* avoid racing against fork and cgroup changes */
 	cpus_read_lock();
+
 	percpu_down_write(&scx_fork_rwsem);
 	scx_cgroup_lock();
 
@@ -2784,8 +2781,9 @@ static struct kthread_worker *scx_create_rt_helper(const char *name)
 	struct kthread_worker *helper;
 
 	helper = kthread_create_worker(0, name);
-	if (helper)
+	if (helper) {
 		sched_set_fifo(helper->task);
+	}
 	return helper;
 }
 
@@ -2813,8 +2811,6 @@ static int scx_ops_enable(struct sched_ext_ops *ops)
 		ret = -EBUSY;
 		goto err_unlock;
 	}
-
-	//slim_walt_enable(true);
 
 	/*
 	 * Set scx_ops, transition to PREPPING and clear exit info to arm the
